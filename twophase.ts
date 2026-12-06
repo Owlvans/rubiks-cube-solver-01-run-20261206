@@ -321,6 +321,24 @@ export function initTables() {
     const twist = (i / N_SLICE) | 0;
     return TABLES.twist[twist * 18 + m] * N_SLICE + ((TABLES.sliceEdges[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0);
   });
+  // Phase-1 pruning, third pair: (twist, flip) ignoring the slice. The
+  // pairwise tables above each ignore one orientation coordinate; this
+  // one ignores only the slice position, so the max of the three is a
+  // much tighter phase-1 bound (it roughly halves the deep phase-1
+  // trees). 2187 x 2048 bytes, built once by BFS like the others.
+  TABLES.twistFlip = buildPruningTable(N_TWIST * N_FLIP, ALL_MOVES, (i, m) => {
+    const flip = i % N_FLIP;
+    const twist = (i / N_FLIP) | 0;
+    return TABLES.twist[twist * 18 + m] * N_FLIP + TABLES.flip[flip * 18 + m];
+  });
+  // The slice position a move leaves from a given slice position, with
+  // the division by the order part done once here instead of per node.
+  TABLES.sliceMove = new Int16Array(N_SLICE * 18);
+  for (let s = 0; s < N_SLICE; s++) {
+    for (let m = 0; m < 18; m++) {
+      TABLES.sliceMove[s * 18 + m] = (TABLES.sliceEdges[s * N_SLICE2 * 18 + m] / N_SLICE2) | 0;
+    }
+  }
   // Phase-2 pruning: (slice-order, corner permutation, parity) and
   // (slice-order, edge permutation, parity). Inside phase 2 the slice
   // edges never leave their slots, so the slice-edges coordinate is
@@ -349,7 +367,7 @@ export function initTables() {
  * until the node budget is spent. Returns {moves, nodes}; moves is null
  * when nothing fits maxLength.
  */
-export function solveCube(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
+export function solveCube(cube, { maxLength = 22, nodes = Infinity, first = false, d1max = 12 } = {}) {
   initTables();
   const flip0 = COORDS.flip.get(cube);
   const twist0 = COORDS.twist.get(cube);
@@ -367,7 +385,11 @@ export function solveCube(cube, { maxLength = 22, nodes = Infinity, first = fals
   let stop = false;
 
   const dist1 = (flip, twist, slice) =>
-    Math.max(TABLES.sliceFlip[N_SLICE * flip + slice], TABLES.sliceTwist[N_SLICE * twist + slice]);
+    Math.max(
+      TABLES.sliceFlip[N_SLICE * flip + slice],
+      TABLES.sliceTwist[N_SLICE * twist + slice],
+      TABLES.twistFlip[twist * N_FLIP + flip],
+    );
   const dist2 = (urToDf, urfToDlf, sliceOrder, parity) =>
     Math.max(
       TABLES.sliceUrToDfParity[(N_SLICE2 * urToDf + sliceOrder) * 2 + parity],
@@ -456,14 +478,20 @@ export function solveCube(cube, { maxLength = 22, nodes = Infinity, first = fals
         togo - 1,
         TABLES.flip[flip * 18 + m],
         TABLES.twist[twist * 18 + m],
-        (TABLES.sliceEdges[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+        TABLES.sliceMove[slice * 18 + m],
         (m / 3) | 0,
       );
       if (stop) return;
     }
   }
 
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
+  // Phase 1 never needs more than 12 moves (the phase-1 coset space has
+  // diameter 12), and past depth 12 the phase-1 tree explodes while the
+  // extra solutions it could represent (a long phase 1 paired with a
+  // very short phase 2) are vanishingly rare. Capping the depth at 12
+  // makes every call's work bounded and lets the caller spend the saved
+  // nodes on other views of the cube instead.
+  for (let d1 = 0; d1 < bestLen && d1 <= d1max && !stop; d1++) {
     phase1(0, d1, flip0, twist0, slice0, 6);
   }
   return { moves: best, nodes: Math.min(spent, nodes) };
