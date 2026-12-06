@@ -3,26 +3,31 @@
 // search nodes so two executions are byte-identical.
 //
 // Strategy:
-//   Pass A - every cube, identity view, 5M nodes, tighten from 22 down.
-//   Pass B - cubes still above 18, worst first: the inverse cube, then
+//   Pass A - every cube, identity view, 6M nodes, tighten from 22 down.
+//   Pass B - worst cubes first: each cube still above 17 is searched
+//            again in every distinct two-phase view - the identity view
+//            with a full 25M-node budget, its inverse, and for each of
 //            the two other phase-1 axes (F as the up face, R as the up
-//            face), 5M nodes each, only looking for strictly shorter.
-//   Pass C - cubes still above 19, worst first: a deeper 20M-node pass
-//            on the identity view and the inverse.
-//   A global node cap bounds passes B and C, so the total work stays
-//   bounded whatever the set looks like. No clock is ever read.
+//            face) both the rotated cube and its inverse - 25M nodes
+//            per view, only looking for strictly shorter solutions.
+//            Rotations about one phase-1 axis are near-equivalent as
+//            searches, so one rotation per axis is enough; the inverse
+//            of a view is a genuinely different search.
+//   Phase 1 is capped at depth 12 inside solveCube (its coset diameter),
+//   which bounds every view's work: a view either exhausts its depth-12
+//   tree or spends its 25M nodes, never more. A global node cap bounds
+//   pass B as a whole, so the total work stays bounded whatever the set
+//   looks like. No clock is ever read.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, FACES, moveName } from './cubie.ts';
 import { initTables, solveCube } from './twophase.ts';
 
 // Work budgets, in search nodes.
-const NODES_PASS_A = 5_000_000;
-const NODES_PASS_B = 5_000_000;
-const NODES_PASS_C = 20_000_000;
-const NODES_EXTRA_CAP = 150_000_000;
-const TARGET_B = 18; // pass B stops improving a cube at or below this
-const TARGET_C = 19; // pass C only touches cubes above this
+const NODES_PASS_A = 6_000_000;
+const NODES_PASS_B = 25_000_000;
+const NODES_EXTRA_CAP = 320_000_000;
+const TARGET_STOP = 17; // pass B starts no new view at or below this
 
 // ---------------------------------------------------------------- rotations
 
@@ -193,7 +198,10 @@ for (const id of order) {
   const cube = Cube.fromFacelets(facelets);
   const entry = results.get(id);
   if (!entry.moves) {
-    const r = solveCube(cube, { maxLength: 22, nodes: 50_000_000, first: true });
+    // Safety net only: pass A solves every valid cube in practice. The
+    // depth cap is lifted here so this fallback keeps the original
+    // solver's reach whatever the set holds.
+    const r = solveCube(cube, { maxLength: 22, nodes: 50_000_000, first: true, d1max: 99 });
     entry.moves = r.moves ? mergeMoves(r.moves) : null;
     entry.nodes += r.nodes;
     continue;
@@ -201,31 +209,26 @@ for (const id of order) {
   const consider = (candidate) => {
     if (candidate && candidate.length < entry.moves.length) entry.moves = candidate;
   };
-  if (entry.moves.length > TARGET_B) {
-    const inv = cube.inverted();
-    const r = solveCube(inv, { maxLength: entry.moves.length - 1, nodes: NODES_PASS_B, first: false });
+  // One pass-B view: solve `viewCube` looking only for a solution
+  // shorter than the current best, then map a found solution back to
+  // the original cube's moves (`back` does that mapping).
+  const tryView = (viewCube, back) => {
+    if (entry.moves.length <= TARGET_STOP) return;
+    if (extraSpent > NODES_EXTRA_CAP) return;
+    const r = solveCube(viewCube, { maxLength: entry.moves.length - 1, nodes: NODES_PASS_B, first: false });
     extraSpent += r.nodes;
-    if (r.moves) consider(mergeMoves(reverseInverse(r.moves)));
-  }
+    entry.nodes += r.nodes;
+    if (r.moves) consider(back(r.moves));
+  };
+  // Identity view with a full budget (pass A only had 6M nodes), then
+  // its inverse, then each other axis and its inverse.
+  tryView(cube, (moves) => mergeMoves(moves));
+  tryView(cube.inverted(), (moves) => mergeMoves(reverseInverse(moves)));
   for (const view of VIEWS.slice(1)) {
-    if (entry.moves.length <= TARGET_B) break;
-    if (extraSpent > NODES_EXTRA_CAP) break;
     const rcube = Cube.fromFacelets(rotateFacelets(facelets, view));
     if (rcube === null) continue;
-    const r = solveCube(rcube, { maxLength: entry.moves.length - 1, nodes: NODES_PASS_B, first: false });
-    extraSpent += r.nodes;
-    if (r.moves) consider(mergeMoves(unmapMoves(r.moves, view)));
-  }
-  if (entry.moves.length > TARGET_C && extraSpent <= NODES_EXTRA_CAP) {
-    const r = solveCube(cube, { maxLength: entry.moves.length - 1, nodes: NODES_PASS_C, first: false });
-    extraSpent += r.nodes;
-    if (r.moves) consider(mergeMoves(r.moves));
-  }
-  if (entry.moves.length > TARGET_C && extraSpent <= NODES_EXTRA_CAP) {
-    const inv = cube.inverted();
-    const r = solveCube(inv, { maxLength: entry.moves.length - 1, nodes: NODES_PASS_C, first: false });
-    extraSpent += r.nodes;
-    if (r.moves) consider(mergeMoves(reverseInverse(r.moves)));
+    tryView(rcube, (moves) => mergeMoves(unmapMoves(moves, view)));
+    tryView(rcube.inverted(), (moves) => mergeMoves(unmapMoves(reverseInverse(moves), view)));
   }
 }
 
